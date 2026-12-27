@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from amp_cli import evidence
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -62,3 +63,19 @@ def test_a_reviewed_pin_never_automerges(path: str, pattern: str, update_type: s
     image = detected_image(path, pattern)
 
     assert settings(image, update_type) == {"automerge": False, "prConcurrentLimit": 2}
+
+
+def test_only_a_new_version_of_the_playwright_image_may_come_without_a_release_date() -> None:
+    """Its registry gives none, and the npm package of the same version keeps the release age."""
+    config = json.loads((ROOT / "renovate.json").read_text())
+    key = "minimumReleaseAgeBehaviour"
+    exceptions = [
+        (rule.get("matchPackageNames"), rule.get("matchUpdateTypes"))
+        for rule in config["packageRules"]
+        if rule.get(key) == "timestamp-optional"
+    ]
+
+    assert key not in config
+    assert exceptions == [
+        ([evidence.PLAYWRIGHT_IMAGE.partition(":")[0]], ["major", "minor", "patch"])
+    ]
