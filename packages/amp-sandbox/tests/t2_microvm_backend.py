@@ -45,8 +45,9 @@ fails; nothing is skipped.
 - ``TestRunLog``: a run followed live with ``amp follow`` through the deployed service: the
   scripted conversation, streamed and not, and nothing that only the box printed; the
   programs a tool call started, as a real box's process recorder reports them, while the
-  agent can neither report one nor register as the recorder; and an agent that works
-  without output is not stopped as idle, while a stuck one is.
+  agent can neither report one nor register as the recorder; an agent that works
+  without output is not stopped as idle, while a stuck one is; and Claude Code asks for the
+  model of the agent definition that ``amp run --agent`` named.
 """
 
 import contextlib
@@ -715,11 +716,11 @@ def sandbox_service() -> Generator[str]:
 
 
 def run_repository(
-    url: str, repository: Path, task: str, *options: str
+    url: str, repository: Path, task: str, *options: str, agent: str = "scripted"
 ) -> tuple[dict[str, Any], str]:
     """``amp run --repository``: the run, and what the command said."""
     out, err = io.StringIO(), io.StringIO()
-    command = ["--url", url, "run", "--agent", "scripted", "--repository", str(repository)]
+    command = ["--url", url, "run", "--agent", agent, "--repository", str(repository)]
     code = amp([*command, "--task", task, *options], out=out, err=err)
     assert code == 0, (out.getvalue(), err.getvalue())
     return cast(dict[str, Any], json.loads(out.getvalue())), err.getvalue()
@@ -1308,6 +1309,28 @@ class TestRunLog:
         [python] = state["toolchains"]["value"]
         assert (python["name"], python["version"]) == ("python", "3.13.18")
         assert re.search(r"@sha256:[0-9a-f]{64}$", python["bundle"]), state
+
+    @pytest.mark.parametrize(
+        ("agent", "asked_for"),
+        [("claude-judging", "claude-opus-5-5"), ("claude-implementing", "claude-sonnet-5-5")],
+    )
+    def test_claude_code_asks_for_the_model_of_the_definition_the_caller_named(
+        self, small_repository: MakeRepository, agent: str, asked_for: str
+    ) -> None:
+        task = 'claude -p "Say hello." < /dev/null'
+        with sandbox_service() as url:
+            run, _ = run_repository(url, small_repository(""), task, agent=agent)
+            path = f"{url}/v1/runs/{run['run_id']}/outputs"
+            state = httpx2.get(f"{path}/factory_state", timeout=60).json()["state"]
+            log = httpx2.get(f"{path}/log", timeout=60).text
+
+        entries = [json.loads(line) for line in log.split("\n") if line]
+        assert state["agent_definition"]["value"]["name"] == agent
+        assert state["agent_definition"]["value"]["model"] == asked_for
+        assert state["models"] == {"value": [asked_for]}, state
+        answers = [entry["model"] for entry in entries if entry["type"] == "model_message"]
+        assert answers, entries
+        assert set(answers) == {asked_for}
 
     def test_the_log_says_what_a_tool_call_started_and_the_agent_cannot_add_to_it(
         self, small_repository: MakeRepository
