@@ -20,7 +20,7 @@ import pytest
 from amp_conformance import serve_asgi
 from amp_pii_service.app import PROCESS_RECORDS
 from amp_pii_service.app import create_app as create_pii_app
-from amp_pii_service.detection import Finding
+from amp_pii_service.detection import Detector, Finding
 from amp_pii_service.mapping import InMemoryMappingStore
 from amp_pii_service.run_log_store import InMemoryRunLogStore, Line
 from amp_pii_service.testing import (
@@ -39,7 +39,7 @@ from starlette.testclient import TestClient
 Entry = dict[str, Any]
 
 
-class _NothingPersonal:
+class _NothingPersonal(Detector):
     def detect(self, text: str) -> list[Finding]:
         return []
 

@@ -16,13 +16,13 @@ import pytest
 from amp_corpus import ENTITY_TYPES, PiiLabel, Posting, corpus_file, dumps
 from amp_eval.cli import default_baseline, main
 from amp_eval.pii import Baseline
-from amp_pii_service.detection import Finding
+from amp_pii_service.detection import Detector, Finding
 
 GERMAN = "Kontakt: Lena Brandt, Tel. 030 1234567, lena@brandt.example.com"
 ENGLISH = "Call Tom Hartley on 020 7946 0123. Ref 2026-0001."
 
 
-class ScriptedDetector:
+class ScriptedDetector(Detector):
     """Finds each given substring wherever it occurs, as the given entity type."""
 
     def __init__(self, finds: Mapping[str, str]) -> None:

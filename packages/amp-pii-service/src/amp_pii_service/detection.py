@@ -8,11 +8,14 @@ reaches the network (Presidio's e-mail recognizer validates domains with ``tldex
 which by default downloads the public suffix list; here it uses the bundled snapshot).
 """
 
+import re
 import threading
-from collections.abc import Collection, Sequence
+from bisect import bisect
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from presidio_analyzer import AnalyzerEngine, EntityRecognizer, RecognizerRegistry
 from presidio_analyzer.nlp_engine import NlpEngineProvider
@@ -26,9 +29,11 @@ from presidio_analyzer.predefined_recognizers import (
 )
 from spacy.lang.de.stop_words import STOP_WORDS as GERMAN_STOP_WORDS
 from spacy.lang.en.stop_words import STOP_WORDS as ENGLISH_STOP_WORDS
+from spacy.tokens import Doc
 from tldextract import TLDExtract
 
 from amp_pii_service.models import model_dir, pinned_models
+from amp_pii_service.turns import Steps, finish
 
 LANGUAGES = ("en", "de")
 
@@ -44,6 +49,20 @@ DEFAULT_ENTITIES = (
     "IP_ADDRESS",
 )
 DEFAULT_SCORE_THRESHOLD = 0.35
+
+#: A longer text is analysed in parts of this many characters: the analyzer's time grows with
+#: the square of the length, and nobody else has a turn before it is done.
+WINDOW = 4_000
+#: What the analyzer sees of the text on either side of a part. No personal value is longer
+#: (an e-mail address has at most 320 characters), so each is seen whole at least once.
+MARGIN = 500
+#: How many characters without a space spaCy's tokenizer gets at once.
+MAX_RUN = 500
+#: With the space after it: spaCy keeps one space with the word before it.
+_LONG_RUN = re.compile(rf"\S{{{MAX_RUN + 1},}} ?")
+#: A piece of such a run: it does not end within a word, unless the word alone is too long.
+_RUN_PIECE = re.compile(rf"(?:\S{{1,{MAX_RUN}}}(?:(?<!\w)|(?!\w))|\S{{1,{MAX_RUN}}}) ?")
+_WORD = re.compile(r"\S+")
 
 _PHONE_CONTEXT = ["phone", "number", "telephone", "cell", "mobile", "call", "tel", "telefon"]
 _PHONE_CONTEXT_DE = ["telefon", "tel", "handy", "mobil", "nummer", "rufnummer", "anrufen"]
@@ -67,6 +86,12 @@ class Detector(Protocol):
 
     def detect(self, text: str) -> list[Finding]: ...
 
+    def scan(self, text: str) -> Steps[list[Finding]]:
+        """:meth:`detect` in steps. A detector that takes long for a long text has more than
+        this one."""
+        yield
+        return self.detect(text)
+
 
 def guess_language(text: str) -> str:
     """``de`` if the text has more German-only than English-only stop words, else ``en``.
@@ -74,10 +99,47 @@ def guess_language(text: str) -> str:
     Stop words are spaCy's own lists, so this needs no language-identification model.
     It is deterministic, and English wins ties (texts without stop words, such as names).
     """
-    words = [word.strip(".,;:!?()[]{}\"'").lower() for word in text.split()]
-    german = sum(word in _ONLY_GERMAN for word in words)
-    english = sum(word in _ONLY_ENGLISH for word in words)
+    return finish(_guess_language(text))
+
+
+def _guess_language(text: str) -> Steps[str]:
+    german = english = 0
+    for count, match in enumerate(_WORD.finditer(text), start=1):
+        if count % 1000 == 0:
+            yield
+        word = match.group().strip(".,;:!?()[]{}\"'").lower()
+        german += word in _ONLY_GERMAN
+        english += word in _ONLY_ENGLISH
     return "de" if german > english else "en"
+
+
+class _PiecewiseTokenizer:
+    """spaCy's tokenizer, for texts with very long runs without a space too.
+
+    spaCy takes the punctuation around such a run off one by one and looks at all the rest each
+    time: 5,000 times ``=`` took 5 s. So a longer run than :data:`MAX_RUN` is cut, between
+    words where there are any. Only what spaCy makes of the text depends on it (names, and the words
+    around a value); the patterns of the other recognizers see it whole.
+    """
+
+    def __init__(self, tokenizer: Any) -> None:
+        self._tokenizer = tokenizer
+
+    def __call__(self, text: str) -> Doc:
+        cuts = [
+            piece.end()
+            for run in _LONG_RUN.finditer(text)
+            for piece in _RUN_PIECE.finditer(text, run.start(), run.end())
+        ]
+        if not cuts:
+            return self._tokenizer(text)
+        words: list[str] = []
+        spaces: list[bool] = []
+        for start, end in pairwise([0, *cuts, len(text)]):
+            for token in self._tokenizer(text[start:end]):
+                words.append(token.text)
+                spaces.append(bool(token.whitespace_))
+        return Doc(self._tokenizer.vocab, words=words, spaces=spaces)
 
 
 class _OfflineEmailRecognizer(EmailRecognizer):
@@ -103,11 +165,21 @@ def _recognizers(language: str) -> list[EntityRecognizer]:
 
 def resolve_overlaps(findings: Sequence[Finding]) -> list[Finding]:
     """Keep non-overlapping findings: the higher score wins, then the longer span."""
-    kept: list[Finding] = []
+    kept: list[Finding] = []  # sorted by position
     for finding in sorted(findings, key=lambda f: (-f.score, -(f.end - f.start), f.start)):
-        if all(finding.end <= other.start or finding.start >= other.end for other in kept):
-            kept.append(finding)
-    return sorted(kept, key=lambda f: f.start)
+        index = bisect(kept, finding.start, key=lambda f: f.start)
+        if index > 0 and kept[index - 1].end > finding.start:
+            continue
+        if index < len(kept) and kept[index].start < finding.end:
+            continue
+        kept.insert(index, finding)
+    return kept
+
+
+def _windows(length: int) -> Iterator[tuple[int, int]]:
+    """Where a text of ``length`` is cut: into parts of :data:`WINDOW`, without gaps."""
+    for start in range(0, max(length, 1), WINDOW):
+        yield start, min(start + WINDOW, length)
 
 
 class PresidioDetector:
@@ -138,12 +210,15 @@ class PresidioDetector:
                 ],
             }
         )
+        engine: Any = provider.create_engine()
+        for pipeline in engine.nlp.values():
+            pipeline.tokenizer = _PiecewiseTokenizer(pipeline.tokenizer)
         registry = RecognizerRegistry(
             recognizers=[r for language in LANGUAGES for r in _recognizers(language)],
             supported_languages=list(LANGUAGES),
         )
         self._analyzer = AnalyzerEngine(
-            nlp_engine=provider.create_engine(),
+            nlp_engine=engine,
             registry=registry,
             supported_languages=list(LANGUAGES),
         )
@@ -152,9 +227,26 @@ class PresidioDetector:
         self._lock = threading.Lock()
 
     def detect(self, text: str) -> list[Finding]:
+        return finish(self.scan(text))
+
+    def scan(self, text: str) -> Steps[list[Finding]]:
         if not text.strip():
             return []
-        language = guess_language(text)
+        language = yield from _guess_language(text)
+        findings: set[Finding] = set()
+        for start, end in _windows(len(text)):
+            offset = max(0, start - MARGIN)
+            findings.update(
+                finding
+                for finding in self._analyze(text[offset : end + MARGIN], offset, language)
+                # What is in the margin only is another window's to find, with more around it.
+                if finding.start < end and finding.end > start
+            )
+            yield
+        return resolve_overlaps(list(findings))
+
+    def _analyze(self, text: str, offset: int, language: str) -> Iterator[Finding]:
+        """What is found in ``text``, which begins at ``offset`` of the whole."""
         with self._lock:
             results = self._analyzer.analyze(
                 text,
@@ -162,10 +254,6 @@ class PresidioDetector:
                 entities=self._entities,
                 score_threshold=self._threshold,
             )
-        return resolve_overlaps(
-            [
-                Finding(r.start, r.end, r.entity_type, language, r.score)
-                for r in results
-                if r.end > r.start
-            ]
-        )
+        for r in results:
+            if r.end > r.start:
+                yield Finding(offset + r.start, offset + r.end, r.entity_type, language, r.score)
