@@ -5,6 +5,7 @@ bundle. With lockfiles, a pod of its own (:class:`PackagePods`, ``amp-microvm-ru
 downloads the packages into a directory of the hand-over storage.
 """
 
+import logging
 import secrets
 import threading
 import time
@@ -22,17 +23,24 @@ from amp_sandbox.backend import (
     RunStatus,
     SandboxId,
 )
-from amp_sandbox.handover import LOCKFILES_SUBDIR, PACKAGES_SUBDIR, HandoverStorage
+from amp_sandbox.handover import (
+    LOCKFILES_SUBDIR,
+    PACKAGE_CACHE_NAME,
+    PACKAGES_SUBDIR,
+    HandoverStorage,
+)
 from amp_sandbox.jobs import LABEL_OWNER, LABEL_SANDBOX, Jobs, pod_security, restricted, why
 from amp_sandbox.lockfiles import MAX_LOCKFILES_BYTES, shown
 from amp_sandbox.microvm_runner import parse_result
-from amp_sandbox.package_fetch import LOCKFILES_DIR, MAX_FETCH_SECONDS, PACKAGES_DIR
+from amp_sandbox.package_fetch import CACHE_DIR, LOCKFILES_DIR, MAX_FETCH_SECONDS, PACKAGES_DIR
 from amp_sandbox.repository_config import (
     RepositoryConfigError,
     read_lockfiles,
     read_repository_config,
 )
 from amp_sandbox.workspace import TooMuchMemoryError, start_commit_objects, workspace_bundle
+
+_LOG = logging.getLogger(__name__)
 
 #: The pods of the package fetch; one NetworkPolicy of amp-base is theirs alone.
 FETCH_POD_NAME = "amp-package-fetch"
@@ -120,7 +128,7 @@ def fetch_job_manifest(config: PackagePodConfig, packages: PackagesId) -> dict[s
             "requests": {"cpu": "100m", "memory": "64Mi"},
             "limits": {"memory": "512Mi"},
         },
-        # This fetch's directories of the hand-over storage and nothing else of it.
+        # This fetch's directories of the hand-over storage and the package cache, nothing else.
         "volumeMounts": [
             {
                 "name": "handover",
@@ -132,6 +140,12 @@ def fetch_job_manifest(config: PackagePodConfig, packages: PackagesId) -> dict[s
                 "name": "handover",
                 "mountPath": str(PACKAGES_DIR),
                 "subPath": f"{packages}/{PACKAGES_SUBDIR}",
+            },
+            {
+                "name": "handover",
+                "mountPath": str(CACHE_DIR),
+                "subPath": PACKAGE_CACHE_NAME,
+                "readOnly": True,
             },
         ],
     }
@@ -240,11 +254,16 @@ class RunPackages:
                 message = shown(result["error"], _MAX_FETCH_ERROR)
                 raise RunRefusedError(RunStatus.PACKAGES_REJECTED, message)
         except OSError as error:
-            self.remove_packages(packages)
+            self._remove(packages)
             raise BackendError(f"cannot store the run's lockfiles: {error}") from error
         except BaseException:
-            self.remove_packages(packages)
+            self._remove(packages)
             raise
+        _LOG.info(
+            "%s: %s packages, %s of them from the package cache, in %s s",
+            packages,
+            *(shown(result.get(name), 20) for name in ("packages", "from_cache", "seconds")),
+        )
         return packages
 
     def directory(self, packages: PackagesId) -> Path:
@@ -252,6 +271,12 @@ class RunPackages:
         return self._handover.fetched(packages)
 
     def remove_packages(self, packages: PackagesId) -> None:
+        """Deletes them from the run's place, after the package cache has taken them over."""
+        # Now and not before the run, which would wait for it.
+        self._handover.keep_packages(packages)
+        self._remove(packages)
+
+    def _remove(self, packages: PackagesId) -> None:
         try:
             self._handover.remove(packages)
         except OSError as error:

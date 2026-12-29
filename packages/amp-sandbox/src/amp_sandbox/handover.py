@@ -6,12 +6,15 @@ from typing import Protocol
 
 from amp_sandbox.backend import PackagesId, SandboxId
 from amp_sandbox.microvm_runner import BUNDLE_NAME, PATCH_NAME, STOP_NAME
+from amp_sandbox.package_cache import PackageCache
 from amp_sandbox.package_fetch import write_request
 from amp_sandbox.workspace import remove_directory
 
 #: Of a fetch's directory: what its pod reads, and what it writes.
 LOCKFILES_SUBDIR = "lockfiles"
 PACKAGES_SUBDIR = "packages"
+#: The package cache. It outlives the runs and the service.
+PACKAGE_CACHE_NAME = "package-cache"
 
 
 class HandoverStorage(Protocol):
@@ -28,7 +31,11 @@ class HandoverStorage(Protocol):
     ) -> None:
         """Make the fetch's directory: what its pod reads in :data:`LOCKFILES_SUBDIR`
         (:func:`amp_sandbox.package_fetch.write_request`), and :data:`PACKAGES_SUBDIR`, empty,
-        which the pod can write. Raises OSError."""
+        which the pod can write; and the package cache, if there is none yet. Raises OSError."""
+        ...
+
+    def keep_packages(self, packages: PackagesId) -> None:
+        """Put what the fetch got into the package cache, for later runs. Its pod must be gone."""
         ...
 
     def stop(self, sandbox: SandboxId) -> None:
@@ -55,6 +62,7 @@ class HandoverDirectory:
 
     def __init__(self, root: Path) -> None:
         self._root = root
+        self._cache = PackageCache(root / PACKAGE_CACHE_NAME)
 
     def place(self, sandbox: SandboxId, bundle: Path, patch: bytes | None) -> None:
         directory = self._root / sandbox
@@ -74,6 +82,7 @@ class HandoverDirectory:
     def place_lockfiles(
         self, packages: PackagesId, lockfiles: dict[str, bytes], toolchains: dict[str, str]
     ) -> None:
+        (self._root / PACKAGE_CACHE_NAME).mkdir(mode=0o750, exist_ok=True)
         directory = self._root / packages
         directory.mkdir(mode=0o750)
         (directory / LOCKFILES_SUBDIR).mkdir(mode=0o750)
@@ -82,6 +91,9 @@ class HandoverDirectory:
         writable.mkdir(mode=0o750)
         # Whatever the umask is; the group stays the storage's.
         writable.chmod(writable.stat().st_mode | 0o070)
+
+    def keep_packages(self, packages: PackagesId) -> None:
+        self._cache.keep(self.fetched(packages))
 
     def stop(self, sandbox: SandboxId) -> None:
         (self._root / sandbox / STOP_NAME).touch(mode=0o640)

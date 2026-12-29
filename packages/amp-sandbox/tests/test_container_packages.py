@@ -28,7 +28,7 @@ from amp_sandbox.backend import (
     SandboxGoneError,
 )
 from amp_sandbox.container import ContainerBackend
-from amp_sandbox.handover import HandoverDirectory
+from amp_sandbox.handover import PACKAGE_CACHE_NAME, HandoverDirectory
 from amp_sandbox.lockfiles import locked_packages
 from amp_sandbox.package_pods import PackagePodConfig, PackagePodConfigError, RunPackages
 from amp_sandbox.testing.contract import commit_all, git
@@ -183,7 +183,22 @@ def test_the_fetched_packages_reach_the_worker_as_an_archive_that_tar_reads(
             0o755
         }
     # Only what was fetched waits for the check box; the copy that was sent is gone.
-    assert [entry.name for entry in handover.iterdir()] == [request.packages]
+    assert {entry.name for entry in handover.iterdir()} == {request.packages, PACKAGE_CACHE_NAME}
+
+
+def test_the_packages_of_a_run_that_has_ended_are_kept_for_later_ones(
+    worker: Worker, handover: Path, request_with_a_lockfile: RunRequest
+) -> None:
+    backend = backend_of(worker, handover)
+    packages = backend.fetch_packages(request_with_a_lockfile)
+    assert packages is not None
+
+    backend.remove_packages(packages)
+
+    assert [entry.name for entry in handover.iterdir()] == [PACKAGE_CACHE_NAME]
+    [entry] = (handover / PACKAGE_CACHE_NAME).iterdir()
+    assert entry.name == f"sha256-{SHA256}"
+    assert entry.read_bytes() == CONTENT
 
 
 def test_a_box_that_does_not_take_the_packages_is_destroyed(
@@ -209,7 +224,8 @@ def test_a_run_stopped_while_its_packages_are_sent_ends_there_and_its_box_is_des
     with pytest.raises(SandboxGoneError, match="stopped while the packages were sent"):
         backend.start(request)
 
-    assert worker.requests[-1] == "DELETE /v1/sandboxes/ctr-1"
+    # The stub can note the request that was broken off after this one.
+    assert "DELETE /v1/sandboxes/ctr-1" in worker.requests
 
 
 def test_no_box_starts_without_the_packages_that_the_repository_asks_for(
@@ -234,7 +250,8 @@ def test_a_fetch_that_was_refused_ends_the_run_and_leaves_nothing(
         packages.fetch_packages(request_with_a_lockfile)
 
     assert refused.value.status is RunStatus.PACKAGES_REJECTED
-    assert list(handover.iterdir()) == []
+    assert [entry.name for entry in handover.iterdir()] == [PACKAGE_CACHE_NAME]
+    assert list((handover / PACKAGE_CACHE_NAME).iterdir()) == []
 
 
 def test_a_package_that_was_missing_ends_the_run_as_packages_rejected_everywhere(
