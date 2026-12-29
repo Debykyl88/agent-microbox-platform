@@ -28,7 +28,7 @@ The one in the run's start commit, and no other: a change that is not committed 
 
 `<name> = "<version>"`, one exact version each, in any combination. Each toolchain is copied into the box, and its programs come first on `PATH`.
 
-| Name | Versions in the pinned agent-microbox v0.2.0 |
+| Name | Versions in the pinned agent-microbox v0.3.0 |
 |---|---|
 | `node` | `22.24.0` |
 | `python` | `3.13.18` |
@@ -95,7 +95,7 @@ A config with a mistake ends the run before its box starts (`policy_rejected`, e
 
 ## Next to `.microbox.toml`
 
-A repository can also have [agent-microbox's own project policy](https://github.com/pmkDev/agent-microbox/blob/v0.2.0/docs/configuration.md#project-policy-consuming-repo-microboxtoml), for use without AMP. Of that file the microVM backend takes `[limits]` and `[toolchains]`, and refuses the rest. `[limits]` may be in one of the two files, not in both. In `.microbox.toml` they follow agent-microbox's rules, and the highest values above do not apply: only the size of the run pod bounds them. A `wall_clock` there still ends the agent's box when it is shorter than the run's time limit. For a run of more than 30 minutes AMP adds a limit to that file, which it cannot do to an inline table (`limits = { ... }`): such a run is refused. A toolchain may be in both, in the same version.
+A repository can also have [agent-microbox's own project policy](https://github.com/pmkDev/agent-microbox/blob/v0.3.0/docs/configuration.md#project-policy-consuming-repo-microboxtoml), for use without AMP. Of that file the microVM backend takes `[limits]` and `[toolchains]`, and refuses the rest. `[limits]` may be in one of the two files, not in both. In `.microbox.toml` they follow agent-microbox's rules, and the highest values above do not apply: only the size of the run pod bounds them. A `wall_clock` there still ends the agent's box when it is shorter than the run's time limit. For a run of more than 30 minutes AMP adds a limit to that file, which it cannot do to an inline table (`limits = { ... }`): such a run is refused. A toolchain may be in both, in the same version.
 
 A repository has no say in its own isolation, so a run whose start commit has one of these in `.microbox.toml` ends before anything of it runs (`policy_rejected`, exit 4); `amp run --repository` refuses it even before the hand-over (exit 2, below). The message names the key. It does not matter what the key holds, nor whether you handed the repository over or named it with `--workspace` ([ADR-0018](adr/0018-repository-config.md#amendment-2026-12-25-a-repository-has-no-hooks-and-opens-no-hosts)).
 
@@ -113,4 +113,12 @@ So is a file that AMP cannot read: a link or a directory, more than 1 MiB, not U
 
 ## Lite mode
 
-Lite mode offers no toolchains, no packages, no checks and no limits yet ([#66](https://github.com/pmkDev/agent-microbox-platform/issues/66)). It refuses a start commit with an `.amp.toml` (`policy_rejected`) rather than run without what the file asks for. The platform does not read `.microbox.toml` there: nothing of it holds, so nothing is refused. `amp run --repository` still [refuses a forbidden one](#next-to-microboxtoml) before the hand-over.
+Lite mode honours the file as full mode does, with these differences:
+
+- **The packages of `lockfiles` are installed with the task's environment.** An install script can see the dummy key and the model's address, which in full mode do not exist yet at that moment. And the packages are sent into the container before the run's time limit begins. The rest of [lockfiles](#lockfiles) is the same.
+- **The disk is not limited.** `disk_mib` is accepted and is in the run's events with `"enforced": false`: Docker cannot bound a container's disk on every machine.
+- **Without `vcpus` and `memory_mib` a container has no limit** but the machine's. When the file names one of the two, the other gets the default above. A container gets no more CPUs than the machine has; when that is fewer than the file names, the run's events say `"enforced": false`.
+- **`[limits]` in a `.microbox.toml` can hold the three names above and no other,** up to the highest values there. microbox's others, such as `patch_bytes` or `idle`, are refused, because nothing in lite mode would enforce them; instead of `wall_clock` use [`amp run --time-limit`](sandbox-service.md#amp).
+- **The toolchains are built into the container image.** `./setup` checks their signatures, not every run ([ADR-0021](adr/0021-lite-modes-toolchains-are-in-its-image.md)).
+
+What containers do not protect against is in the [limits](limits.md#lite-mode-limits).

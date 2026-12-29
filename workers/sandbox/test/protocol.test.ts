@@ -7,7 +7,10 @@ const valid = {
   run_id: "20261219T193214Z-b85fa8c258ae9afd",
   base_commit: "a".repeat(40),
   task: "true",
-  agent: { name: "claude-code", image: "microbox-claude", profiles: ["offline"] },
+  agent: { name: "claude-code", image: "microbox-claude", profiles: ["offline"], model: "claude-haiku-5-5" },
+  config: { toolchains: [], limits: [] },
+  check: null,
+  problem: null,
   workspace_bundle: toBase64(new TextEncoder().encode("# v2 git bundle\n")),
 };
 
@@ -22,7 +25,7 @@ describe("a start request", () => {
   it("is parsed when it has exactly the fields", () => {
     const parsed = parseStartRequest(valid);
     assert.equal(parsed.runId, valid.run_id);
-    assert.deepEqual(parsed.agent.profiles, ["offline"]);
+    assert.deepEqual(parsed.agent, valid.agent);
     assert.equal(new TextDecoder().decode(parsed.bundle), "# v2 git bundle\n");
   });
 
@@ -34,6 +37,13 @@ describe("a start request", () => {
   it("is refused without a field", () => {
     const { task: _task, ...missing } = valid;
     refused(missing);
+  });
+
+  it("may name no model, and is refused with an odd one", () => {
+    assert.equal(parseStartRequest({ ...valid, agent: { ...valid.agent, model: null } }).agent.model, null);
+    for (const model of ["", "a b", "$(id)", 5]) refused({ ...valid, agent: { ...valid.agent, model } });
+    const { model: _model, ...unnamed } = valid.agent;
+    refused({ ...valid, agent: unnamed });
   });
 
   it("is refused with a short or upper-case commit id", () => {
@@ -48,6 +58,42 @@ describe("a start request", () => {
 
   it("is refused with a bundle that is not base64", () => {
     refused({ ...valid, workspace_bundle: "%%%" });
+  });
+
+  it("says what the repository config asks for, or that nobody could read it", () => {
+    const config = {
+      toolchains: [{ name: "python", version: "3.13.18" }],
+      limits: [{ name: "memory_mib", value: 8192, reason: "linking needs it" }],
+    };
+    assert.deepEqual(parseStartRequest({ ...valid, config }).config, config);
+    assert.equal(parseStartRequest({ ...valid, config: null }).config, null);
+  });
+
+  it("is refused with a config that could say more than toolchains and limits", () => {
+    const [toolchains, limits] = [[], []];
+    refused({ ...valid, config: { toolchains, limits, egress: ["example.com"] } });
+    for (const name of ["../node", "a b", "", 5]) refused({ ...valid, config: { toolchains: [{ name, version: "1.0" }], limits } });
+    for (const version of ["../1", "1 2", "$(id)", ""]) {
+      refused({ ...valid, config: { toolchains: [{ name: "node", version }], limits } });
+    }
+    for (const limit of [
+      { name: "pids", value: 1, reason: null },
+      { name: "vcpus", value: 0, reason: null },
+      { name: "vcpus", value: "2", reason: null },
+      { name: "vcpus", value: 2, reason: 5 },
+    ]) {
+      refused({ ...valid, config: { toolchains, limits: [limit] } });
+    }
+  });
+
+  it("can be one for a check box, with the patch and the commands", () => {
+    const check = { patch: toBase64(new TextEncoder().encode("diff")), directory: ".amp-checks-0123456789abcdef", commands: ["make test"] };
+    const parsed = parseStartRequest({ ...valid, check }).check;
+    assert.equal(new TextDecoder().decode(parsed?.patch), "diff");
+    assert.deepEqual([parsed?.directory, parsed?.commands], [".amp-checks-0123456789abcdef", ["make test"]]);
+    for (const directory of [".amp-checks-0", "..", "a/b", "/tmp", ""]) refused({ ...valid, check: { ...check, directory } });
+    for (const problem of ["problem", ".amp-packages-0/problem", "../.amp-packages-0123456789abcdef/problem", 5]) refused({ ...valid, problem });
+    for (const commands of [[5], "make test", ["x".repeat(4097)]]) refused({ ...valid, check: { ...check, commands } });
   });
 
   it("is refused when it is not an object", () => {
